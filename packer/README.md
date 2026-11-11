@@ -59,7 +59,7 @@ The process has four phases:
 
 ### Cluster prerequisites: Longhorn storage
 
-KubeVirt VM disks — including the **golden image** — must be **Block** volumes on a
+KubeVirt VM disks - including the **golden image** - must be **Block** volumes on a
 storage class that supports RWX+Block (`kubev-vms`: Longhorn with `migratable: "true"`).
 The golden must be Block because deploys clone it into a Block VM disk, and only a
 **Block→Block** clone is a raw `dd` copy. A **Filesystem** golden instead forces a
@@ -142,10 +142,10 @@ just build          # Run the Packer build (~45 min)
 
 **Default credentials:**
 
-| Phase | User | Password | Configured in |
-|-------|------|----------|---------------|
-| During build (WinRM/Packer) | `admin` | `admin` | `autounattend.xml`, `windows-10.pkr.hcl` |
-| After sysprep (cloned VMs) | `root` | `toor` | `unattend-oobe.xml` |
+| Phase                       | User    | Password | Configured in                            |
+|-----------------------------|---------|----------|------------------------------------------|
+| During build (WinRM/Packer) | `admin` | `admin`  | `autounattend.xml`, `windows-10.pkr.hcl` |
+| After sysprep (cloned VMs)  | `root`  | `toor`   | `unattend-oobe.xml`                      |
 
 The build user `admin` is created by `autounattend.xml` for Packer's WinRM provisioning. After sysprep, cloned VMs boot with the `root`/`toor` account configured in `unattend-oobe.xml` (auto-login enabled).
 
@@ -188,7 +188,7 @@ export DST_KUBECONFIG=/path/to/target-cluster-kubeconfig
 just upload-to-kubev
 ```
 
-`virtctl image-upload` pushes the disk straight to CDI's upload proxy — faster than the OCI
+`virtctl image-upload` pushes the disk straight to CDI's upload proxy - faster than the OCI
 route and works when the target cluster can't pull from a registry (air-gapped /
 network-restricted). The script sets up a `kubectl port-forward` automatically if the proxy
 isn't externally exposed.
@@ -198,13 +198,13 @@ It creates, in namespace `win10-golden`:
 - a **Block** DataVolume/PVC `windows-10-golden` on the `kubev-vms` StorageClass, and
 - a DataSource `windows-10-golden` pointing at it.
 
-**Block mode is mandatory** — see [Cluster prerequisites: Longhorn storage](#cluster-prerequisites-longhorn-storage)
+**Block mode is mandatory** - see [Cluster prerequisites: Longhorn storage](#cluster-prerequisites-longhorn-storage)
 for why (a Filesystem golden makes every clone hang on `lost+found`). Override the defaults
 with env vars: `TARGET_NS` (`win10-golden`), `DISK_SIZE` (`50Gi`),
 `TARGET_STORAGE_CLASS` (`kubev-vms`), `VOLUME_MODE` (`block`), `ACCESS_MODE` (`ReadWriteMany`).
 
-From here, deploy VMs either by **cloning** this DataSource — Phase 4 Option A with
-`just --set build_namespace win10-golden deploy <ns>` — or by booting the uploaded disk
+From here, deploy VMs either by **cloning** this DataSource - Phase 4 Option A with
+`just --set build_namespace win10-golden deploy <ns>` - or by booting the uploaded disk
 **directly** (Phase 4 Option C).
 
 ### Phase 4: Deploy VMs
@@ -253,12 +253,12 @@ take the target namespace as a **required** argument, e.g. `just deploy my-win10
 The deployment manifest `vm-from-golden-image.yaml` is namespace-agnostic via two
 placeholder tokens that the Justfile substitutes with `sed`:
 
-- `__TODO_NAMESPACE__` — the runtime namespace to deploy into (the required recipe argument).
-- `__TODO_BUILD_NAMESPACE__` — the namespace holding the golden image (the `build_namespace` variable).
+- `__TODO_NAMESPACE__` - the runtime namespace to deploy into (the required recipe argument).
+- `__TODO_BUILD_NAMESPACE__` - the namespace holding the golden image (the `build_namespace` variable).
 
 ## Configuration
 
-**Justfile variables** — override per invocation with `just --set <name> <value> <recipe>`,
+**Justfile variables** - override per invocation with `just --set <name> <value> <recipe>`,
 or edit the defaults in the `Justfile`:
 
 | Variable          | Default                                                  | Description                                                        |
@@ -270,11 +270,11 @@ or edit the defaults in the `Justfile`:
 | `registry_image`  | `quay.io/toschneck/kvirt-disks-windows-10-golden:latest` | Target OCI registry image                                          |
 | `output_dir`      | `./generated`                                            | Where `just generate` writes rendered manifests                    |
 
-The **runtime namespace is not a variable** — it is a required argument to the deploy
+The **runtime namespace is not a variable** - it is a required argument to the deploy
 recipes (`just deploy <namespace>`, `just generate <namespace>`, …) and fills
 `__TODO_NAMESPACE__`.
 
-**Environment variables** — read by the `image-export/*.sh` scripts:
+**Environment variables** - read by the `image-export/*.sh` scripts:
 
 | Variable               | Default                          | Description                                             |
 |------------------------|----------------------------------|---------------------------------------------------------|

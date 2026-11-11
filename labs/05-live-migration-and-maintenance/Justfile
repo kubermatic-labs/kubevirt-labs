@@ -1,0 +1,218 @@
+# Live migration, host maintenance and host failure on Kubermatic Virtualization
+#
+# Every recipe acts on the two lab VMs only (LAB_LINUX_VM, LAB_WINDOWS_VM), so it is safe on a
+# shared cluster: the drain evicts nothing but their pods, the failure hits one VM's pod.
+# README.md has the steps and the measured timings.
+#
+#   before the lab    just preflight probe-up
+#   in the lab        just probe (second terminal), UI Migrate or just migrate, just drain, just kill <vm>
+#   afterwards        just cleanup
+#   self-test         just e2e   (moves the lab VMs between nodes, restarts the Linux VM once)
+
+set shell := ["bash", "-uc"]
+
+kubeconfig := env("KUBEV_KUBECONFIG", env("KUBECONFIG", home_directory() / ".kube/config"))
+namespace  := env("KUBEV_NAMESPACE", "kubermatic-virtualization")
+# NAD of the VMs' subnet; KubeV names a Kube-OVN subnet and its NAD the same
+network    := env("KUBEV_NETWORK", "kubermatic-virtualization-tenant-subnet-01-sn")
+linux_vm   := env("LAB_LINUX_VM", "lab-ubuntu")
+windows_vm := env("LAB_WINDOWS_VM", "lab-win10")
+# the launcher pods of the two lab VMs
+lab_pods   := "kubevirt.io=virt-launcher,vm.kubevirt.io/name in (" + linux_vm + "," + windows_vm + ")"
+# jq filter for nodes that take VMs: uncordoned, no NoSchedule/NoExecute taint (control-plane nodes run virt-handler but are tainted)
+vm_nodes   := 'select(.spec.unschedulable != true and ([.spec.taints[]? | select(.effect != "PreferNoSchedule")] | length == 0))'
+j          := just_executable() + " --justfile " + justfile()
+
+export KUBECONFIG := kubeconfig
+
+[private]
+default:
+    @just --list --unsorted --list-heading $'Live migration, maintenance and host failure (lab VMs only)\n\n'
+
+# ==============================================================================
+# check
+# ==============================================================================
+
+# Check the cluster and the two lab VMs before the lab
+[group('check')]
+preflight:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    fail=0
+    ok()   { printf '  ok    %s\n' "$1"; }
+    miss() { printf '  MISS  %s\n' "$1"; fail=1; }
+    kubectl get ns {{namespace}} --request-timeout=20s >/dev/null 2>&1 && ok "cluster reachable" || miss "cluster reachable"
+    nodes=$(kubectl get nodes -l kubevirt.io/schedulable=true -o json | jq '[.items[] | {{vm_nodes}}] | length')
+    [ "${nodes:-0}" -ge 2 ] && ok "$nodes nodes to migrate between" || miss "2+ uncordoned nodes for VMs (found ${nodes:-0})"
+    for vm in {{linux_vm}} {{windows_vm}}; do
+      vmi=$(kubectl -n {{namespace}} get vmi "$vm" -o json 2>/dev/null) || { miss "$vm running"; continue; }
+      [ "$(jq -r .status.phase <<<"$vmi")" = Running ] && ok "$vm running" || miss "$vm running"
+      [ "$(jq -r '[.status.conditions[]? | select(.type == "LiveMigratable")][0].status' <<<"$vmi")" = True ] \
+        && ok "$vm live-migratable" || miss "$vm live-migratable"
+      [ "$(jq -r '.spec.evictionStrategy // "None"' <<<"$vmi")" = LiveMigrate ] \
+        && ok "$vm evictionStrategy LiveMigrate" || miss "$vm evictionStrategy LiveMigrate (a drain would shut it down)"
+    done
+    for t in virtctl jq perl; do command -v $t >/dev/null && ok "$t" || miss "$t"; done
+    exit $fail
+
+# Nodes, lab VMs (node, IP, live-migratable, eviction strategy), the latest lab migrations
+[group('check')]
+status:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    kubectl get nodes -l kubevirt.io/schedulable=true -o json | jq -r '.items[] | select(.spec.unschedulable or ({{vm_nodes}})) |
+      "node \(.metadata.name): \(if .spec.unschedulable then "CORDONED" else "schedulable" end)"'
+    vmis=$(kubectl -n {{namespace}} get vmi {{linux_vm}} {{windows_vm}} --ignore-not-found -o json)
+    [ -n "$vmis" ] || { echo "neither {{linux_vm}} nor {{windows_vm}} runs"; vmis='{"items": []}'; }
+    jq -r '.items[] | "\(.metadata.name): \(.status.phase) on \(.status.nodeName // "-"), ip \(.status.interfaces[0].ipAddress // "-")" +
+      " | live-migratable \([.status.conditions[]? | select(.type == "LiveMigratable")][0].status // "-")" +
+      " | eviction \(.spec.evictionStrategy // "None")"' <<<"$vmis"
+    kubectl -n {{namespace}} get vmim -o json | jq -r --argjson names "$(jq '[.items[].metadata.name]' <<<"$vmis")" '
+      [.items[] | select(.spec.vmiName as $n | $names | index($n))] | sort_by(.metadata.creationTimestamp) | .[-4:][] |
+      "migration \(.metadata.name): \(.status.phase) \(.status.migrationState.sourceNode // "?") -> \(.status.migrationState.targetNode // "?")"'
+
+# ==============================================================================
+# lab
+# ==============================================================================
+
+# Start the probe pod on the VMs' subnet: ping to the Linux VM, TCP connect to the Windows VM's RDP port
+[group('lab')]
+probe-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    vmip() { kubectl -n {{namespace}} get vmi "$1" -o jsonpath='{.status.interfaces[0].ipAddress}' 2>/dev/null; }
+    export NAMESPACE={{namespace}} NETWORK={{network}} LINUX_IP=$(vmip {{linux_vm}}) WINDOWS_IP=$(vmip {{windows_vm}})
+    [ -n "$LINUX_IP" ] && [ -n "$WINDOWS_IP" ] || { echo "both lab VMs must run - see 'just status'"; exit 1; }
+    kubectl -n {{namespace}} delete pod lab-probe --ignore-not-found --wait=true >/dev/null
+    perl -pe 's/\$\{(\w+)\}/exists $ENV{$1} ? $ENV{$1} : $&/ge' "{{justfile_directory()}}/probe-pod.yaml" | kubectl apply -f -
+    kubectl -n {{namespace}} wait --for=condition=Ready pod/lab-probe --timeout=120s >/dev/null
+    echo "probe: ping {{linux_vm}} ($LINUX_IP), TCP {{windows_vm}}:3389 ($WINDOWS_IP) - watch it with 'just probe'"
+
+# Live view for a second terminal: every 5 s the pings and RDP connects of the last 5 s (Ctrl-C to stop)
+[group('lab')]
+probe:
+    #!/usr/bin/env bash
+    kubectl -n {{namespace}} logs -f --tail=1 lab-probe | awk '
+      /^ping/ { if (match($0, /icmp_seq=[0-9]+/)) { s = substr($0, RSTART + 9, RLENGTH - 9) + 0; if (p && s > p + 1) lost += s - p - 1; got++; p = s } }
+      /^rdp/  { if ($3 == "ok") ok++; else failed++
+                if (++n % 10 == 0) {
+                  printf "%s  ping %2d ok %3d lost  |  rdp %2d ok %2d failed%s\n", $2, got, lost, ok, failed, (lost || failed) ? "   <--" : ""
+                  fflush(); got = lost = ok = failed = 0 } }'
+
+# Live-migrate a lab VM from the CLI (the UI: VM > ... > Migrate) and time the phases
+[group('lab')]
+migrate vm=linux_vm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    since=$(date +%s)
+    virtctl migrate -n {{namespace}} {{vm}} 2> >(grep -vE 'virtctl version|Client Version|Server Version' >&2)
+    sleep 2
+    m=$(kubectl -n {{namespace}} get vmim -l kubevirt.io/vmi-name={{vm}} --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')
+    {{j}} _follow "$m"
+    {{j}} _probe-since "$since"
+
+# Host maintenance, scoped to the lab VMs: cordon a node, evict the lab VM pods (they live-migrate), uncordon
+[group('lab')]
+drain node="":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    node="{{node}}"
+    [ -n "$node" ] || node=$(kubectl -n {{namespace}} get vmi {{linux_vm}} -o jsonpath='{.status.nodeName}' 2>/dev/null)
+    [ -n "$node" ] || { echo "no node given and {{linux_vm}} does not run - 'just drain <node>'"; exit 1; }
+    echo "lab VMs on $node: $(kubectl -n {{namespace}} get vmi {{linux_vm}} {{windows_vm}} --ignore-not-found -o json | jq -r --arg n "$node" '[.items[]? | select(.status.nodeName == $n) | .metadata.name] | join(", ")')"
+    since=$(date +%s)
+    # uncordon also when the drain fails or is interrupted
+    trap 'kubectl uncordon "$node" >/dev/null' EXIT
+    kubectl cordon "$node"
+    # only the lab VMs' launcher pods - a full drain would also move (or block on) other people's VMs.
+    # The eviction webhook answers each eviction with "Eviction triggered evacuation" (= a live
+    # migration) and kubectl retries every 5 s; awk prints each distinct line once.
+    kubectl drain "$node" --pod-selector='{{lab_pods}}' \
+      --delete-emptydir-data --ignore-daemonsets --timeout=8m 2>&1 | awk '!seen[$0]++'
+    rc=${PIPESTATUS[0]}
+    kubectl uncordon "$node"; trap - EXIT
+    echo "drain finished after $(( $(date +%s) - since )) s (exit $rc)"
+    {{j}} status
+    {{j}} _probe-since "$since"
+    exit $rc
+
+# Simulated host failure for one lab VM: kill its virt-launcher pod (= the QEMU process) and time the recovery
+[group('lab')]
+kill vm:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    case "{{vm}}" in
+      {{linux_vm}}|{{windows_vm}}) ;;
+      *) echo "{{vm}} is not one of the lab VMs ({{linux_vm}}, {{windows_vm}}) - refusing"; exit 1;;
+    esac
+    vm=$(kubectl -n {{namespace}} get vm {{vm}} -o json 2>/dev/null) || { echo "no VM {{vm}}"; exit 1; }
+    case "$(jq -r '.spec.runStrategy // "-"' <<<"$vm")" in
+      Always|RerunOnFailure) ;;
+      *) echo "{{vm}}: runStrategy is not Always - nothing would restart it"; exit 1;;
+    esac
+    old=$(kubectl -n {{namespace}} get vmi {{vm}} -o jsonpath='{.metadata.uid}')
+    pod=$(kubectl -n {{namespace}} get pod -l kubevirt.io=virt-launcher,vm.kubevirt.io/name={{vm}} \
+      --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    [ -n "$pod" ] || { echo "{{vm}} has no running launcher pod"; exit 1; }
+    echo "$(date +%T) force-deleting $pod on $(kubectl -n {{namespace}} get pod "$pod" -o jsonpath='{.spec.nodeName}') - no shutdown, like a host losing power"
+    since=$(date +%s)
+    kubectl -n {{namespace}} delete pod "$pod" --force --grace-period=0 2>/dev/null
+    while :; do
+      read -r uid phase node < <(kubectl -n {{namespace}} get vmi {{vm}} -o jsonpath='{.metadata.uid} {.status.phase} {.status.nodeName}' 2>/dev/null)
+      [ -n "${uid:-}" ] && [ "$uid" != "$old" ] && [ "${phase:-}" = Running ] && break
+      [ $(( $(date +%s) - since )) -gt 300 ] && { echo "not back after 5 min - kubectl -n {{namespace}} describe vmi {{vm}}"; exit 1; }
+      sleep 2
+    done
+    echo "$(date +%T) new VMI Running on $node after $(( $(date +%s) - since )) s, the guest boots now (login prompt ~25 s later)"
+
+# ==============================================================================
+# clean up and self-test
+# ==============================================================================
+
+# Delete the probe pod (the lab VMs stay)
+[group('clean up')]
+cleanup:
+    kubectl -n {{namespace}} delete pod lab-probe --ignore-not-found
+
+# Self-test: probe, migrate both VMs, scoped drain, simulated failure of the Linux VM, cleanup
+[group('self-test')]
+e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    started=$(date +%s)
+    # a probe that ran before the self-test stays (and gets the current VM IPs)
+    if kubectl -n {{namespace}} get pod lab-probe >/dev/null 2>&1; then keep=1; else keep=0; fi
+    trap 'echo; echo "== cleanup"; [ $keep = 1 ] || {{j}} cleanup' EXIT
+    {{j}} preflight
+    {{j}} probe-up
+    echo "== 1. live migration {{linux_vm}}";   {{j}} migrate {{linux_vm}}
+    echo "== 2. live migration {{windows_vm}}"; {{j}} migrate {{windows_vm}}
+    echo "== 3. scoped drain";                  {{j}} drain
+    echo "== 4. simulated host failure";        {{j}} kill {{linux_vm}}
+    echo "== e2e passed in $(( ($(date +%s) - started) / 60 )) min"
+
+# Wait for a migration to end and print source, target and how long each part took
+[private]
+_follow m:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    for _ in $(seq 100); do
+      case "$(kubectl -n {{namespace}} get vmim {{m}} -o jsonpath='{.status.phase}')" in Succeeded|Failed) break;; esac
+      sleep 3
+    done
+    kubectl -n {{namespace}} get vmim {{m}} -o json | jq -r '
+      .status as $s | ([$s.phaseTransitionTimestamps[]? | {(.phase): (.phaseTransitionTimestamp | fromdateiso8601)}] | add) as $t |
+      "\(.spec.vmiName): \($s.phase), \($s.migrationState.sourceNode // "?") -> \($s.migrationState.targetNode // "?")" +
+      (if $t.Pending and $t.Running and ($t.Succeeded // $t.Failed) then
+        " | target pod ready after \($t.Running - $t.Pending) s, memory copy + switchover \(($t.Succeeded // $t.Failed) - $t.Running) s"
+       else "" end) + " | mode \($s.migrationState.mode // "-")"'
+
+# What the probe saw since a point in time (epoch seconds): lost pings, failed RDP connects
+[private]
+_probe-since since:
+    #!/usr/bin/env bash
+    kubectl -n {{namespace}} get pod lab-probe >/dev/null 2>&1 || exit 0
+    kubectl -n {{namespace}} logs lab-probe --since=$(( $(date +%s) - {{since}} + 2 ))s | awk '
+      /^ping/ { if (match($0, /icmp_seq=[0-9]+/)) { s = substr($0, RSTART + 9, RLENGTH - 9) + 0; if (p && s > p + 1) lost += s - p - 1; p = s } }
+      /^rdp/  { if ($3 != "ok") failed++ }
+      END     { printf "probe: %d pings lost (%.1f s), %d RDP connects failed (%.1f s)\n", lost, lost * 0.2, failed, failed * 0.5 }'

@@ -1,0 +1,139 @@
+# Two VMs that do not start, one per classic cause, on Kubermatic Virtualization
+#
+#   lab-broken-net   NIC on a subnet that does not exist      -> fix in the dashboard (Edit > Networking)
+#   lab-broken-disk  disk image tag with a typo, import fails -> fix the image and recreate the disk
+#
+#   before the lab    just break   (a few minutes ahead: the network case shows only after its disk import)
+#   in the lab        dashboard: Events tab, View Conditions; just diagnose <vm>; just fix-disk
+#   afterwards        just cleanup
+#   self-test         just e2e
+
+set shell := ["bash", "-uc"]
+
+kubeconfig := env("KUBEV_KUBECONFIG", env("KUBECONFIG", home_directory() / ".kube/config"))
+namespace  := env("KUBEV_NAMESPACE", "kubermatic-virtualization")
+# the subnet the network case points at by mistake (it must not exist), and the one that exists
+bad_net    := env("KUBEV_BAD_NETWORK", "kubermatic-virtualization-tenant-subnet-02-sn")
+good_net   := env("KUBEV_NETWORK", "kubermatic-virtualization-tenant-subnet-01-sn")
+good_image := "docker://quay.io/kubermatic-virt-disks/ubuntu:24.04-amd64"
+j          := just_executable() + " --justfile " + justfile()
+
+export KUBECONFIG := kubeconfig
+
+[private]
+default:
+    @just --list --unsorted --list-heading $'Troubleshooting: a VM that does not start (network, storage)\n\n'
+
+# ==============================================================================
+# lab
+# ==============================================================================
+
+# Create both broken VMs
+[group('lab')]
+break:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    nad() { kubectl -n {{namespace}} get network-attachment-definitions "$@"; }
+    if ! nad {{good_net}} >/dev/null 2>&1; then
+      echo "network {{good_net}} not found: set KUBEV_NETWORK to one of: $(nad -o name | cut -d/ -f2 | xargs)"; exit 1
+    fi
+    if nad {{bad_net}} >/dev/null 2>&1; then
+      echo "network {{bad_net}} exists, so lab-broken-net would start: set KUBEV_BAD_NETWORK to a name that does not exist"; exit 1
+    fi
+    export NAMESPACE={{namespace}} NETWORK={{good_net}} BAD_NETWORK={{bad_net}}
+    for f in broken-network-vm.yaml broken-storage-vm.yaml; do
+      perl -pe 's/\$\{(\w+)\}/exists $ENV{$1} ? $ENV{$1} : $&/ge' "{{justfile_directory()}}/$f" | kubectl apply -f -
+    done
+
+# Both VMs: status, the failing conditions (View Conditions in the dashboard), disk phase and importer restarts
+[group('lab')]
+status:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    for vm in lab-broken-net lab-broken-disk; do
+      st=$(kubectl -n {{namespace}} get vm $vm -o jsonpath='{.status.printableStatus}' 2>/dev/null) || { echo "$vm: not deployed"; continue; }
+      echo "$vm: $st"
+      kubectl -n {{namespace}} get vmi $vm -o json 2>/dev/null | jq -r '.status.conditions[]? | select(.status == "False" and .message) | "  condition \(.type)=False \(.reason // ""): \(.message[0:160])"'
+      kubectl -n {{namespace}} get dv $vm-disk0 -o json 2>/dev/null | jq -r '"  disk \(.metadata.name): \(.status.phase) \(.status.progress // "")\(if (.status.restartCount // 0) > 0 then ", importer restarts \(.status.restartCount)" else "" end)"'
+    done
+
+# What the dashboard's Events tab and View Conditions show, from the CLI
+[group('lab')]
+diagnose vm:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    echo "== VM and VMI status"
+    kubectl -n {{namespace}} get vm,vmi {{vm}} 2>&1 | grep -v NotFound
+    echo "== conditions"
+    kubectl -n {{namespace}} get vmi {{vm}} -o json 2>/dev/null | jq -r '.status.conditions[]? | "\(.type)=\(.status) \(.reason // "") \(.message // "" | .[0:200])"'
+    echo "== warning events of the VM, its VMI, pods and disk"
+    kubectl -n {{namespace}} get events --field-selector type=Warning -o json | jq -r --arg vm {{vm}} '
+      .items[] | select(.involvedObject.name | startswith($vm) or startswith("virt-launcher-" + $vm) or startswith("importer-" + $vm)) |
+      "\(.lastTimestamp // .eventTime | .[11:19]) \(.involvedObject.kind)/\(.involvedObject.name) \(.reason) (x\(.count // 1)): \(.message[0:200])"' | tail -8
+
+# CLI equivalent of the dashboard fix for lab-broken-net: NIC to the existing subnet, then restart
+[group('lab')]
+fix-net:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    since=$(date +%s)
+    bad="{{bad_net}}.{{namespace}}.ovn.kubernetes.io~1logical_switch" good="{{good_net}}.{{namespace}}.ovn.kubernetes.io~1logical_switch"
+    # the same two fields the dashboard rewrites: the multus network name and Kube-OVN's logical switch annotation
+    kubectl -n {{namespace}} patch vm lab-broken-net --type json -p "$(jq -nc --arg bad "$bad" --arg good "$good" --arg net "{{namespace}}/{{good_net}}" --arg ls "{{good_net}}" '[
+      {op: "replace", path: "/spec/template/spec/networks/0/multus/networkName", value: $net},
+      {op: "remove",  path: "/spec/template/metadata/annotations/\($bad)"},
+      {op: "add",     path: "/spec/template/metadata/annotations/\($good)", value: $ls}]')"
+    virtctl restart -n {{namespace}} lab-broken-net 2> >(grep -vE 'virtctl version|Client Version|Server Version' >&2)
+    {{j}} _wait-running lab-broken-net "$since"
+
+# Fix lab-broken-disk: correct the image URL in the VM, delete the failed disk, the VM recreates it
+[group('lab')]
+fix-disk:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    since=$(date +%s)
+    kubectl -n {{namespace}} patch vm lab-broken-disk --type json \
+      -p '[{"op": "replace", "path": "/spec/dataVolumeTemplates/0/spec/source/registry/url", "value": "{{good_image}}"}]'
+    kubectl -n {{namespace}} delete dv lab-broken-disk-disk0 --wait=true
+    {{j}} _wait-running lab-broken-disk "$since"
+
+# ==============================================================================
+# clean up and self-test
+# ==============================================================================
+
+# Delete both broken VMs (their disks go with them)
+[group('clean up')]
+cleanup:
+    @kubectl -n {{namespace}} delete vm lab-broken-net lab-broken-disk --ignore-not-found --wait=true
+
+# Self-test: break both, wait for each symptom, fix both, clean up
+[group('self-test')]
+e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    started=$(date +%s)
+    trap 'echo; echo "== cleanup"; {{j}} cleanup' EXIT
+    echo "== 1. break"; {{j}} break
+    echo "== 2. symptoms (the network case shows after its disk import)"
+    net="" disk=""
+    for _ in $(seq 100); do
+      [ -n "$net" ] || { kubectl -n {{namespace}} get vmi lab-broken-net -o json 2>/dev/null | jq -e '.status.conditions[]? | select(.reason == "FailedCreate" and (.message | test("network attachment definition")))' >/dev/null && net=$(( $(date +%s) - started )); }
+      [ -n "$disk" ] || { kubectl -n {{namespace}} get events --field-selector type=Warning,reason=ImagePullFailed -o json | jq -e '.items[] | select(.involvedObject.name | test("lab-broken-disk"))' >/dev/null && disk=$(( $(date +%s) - started )); }
+      [ -n "$net" ] && [ -n "$disk" ] && break
+      sleep 3
+    done
+    [ -n "$net" ] && [ -n "$disk" ] || { echo "FAIL: symptoms not seen (network: ${net:-no}, storage: ${disk:-no})"; {{j}} status; exit 1; }
+    echo "symptoms after ${disk} s (storage: ImagePullFailed) and ${net} s (network: FailedCreate)"
+    {{j}} status
+    echo "== 3. fix the network case"; {{j}} fix-net
+    echo "== 4. fix the storage case"; {{j}} fix-disk
+    echo "== e2e passed in $(( ($(date +%s) - started) / 60 )) min"
+
+[private]
+_wait-running vm since:
+    #!/usr/bin/env bash
+    for _ in $(seq 100); do
+      [ "$(kubectl -n {{namespace}} get vmi {{vm}} -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] && { echo "{{vm}}: Running after $(( $(date +%s) - {{since}} )) s"; exit 0; }
+      sleep 3
+    done
+    echo "{{vm}}: not Running after 5 min - just diagnose {{vm}}"; exit 1

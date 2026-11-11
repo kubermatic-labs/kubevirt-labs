@@ -1,0 +1,63 @@
+# Troubleshooting case "VM does not start - network": the NIC names a Kube-OVN subnet / NAD
+# that does not exist (by default tenant-subnet-02; the lab VMs use tenant-subnet-01). The disk
+# imports fine, then the launcher pod never gets its network. Fix in the UI: Edit > Networking >
+# pick the existing subnet > Save and restart. `just break` fills in the ${...} values.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: lab-broken-net
+  namespace: ${NAMESPACE}
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: VirtualMachineClusterInstancetype
+    name: u1.small
+  preference:
+    kind: VirtualMachineClusterPreference
+    name: ubuntu
+  dataVolumeTemplates:
+    - metadata:
+        name: lab-broken-net-disk0
+      spec:
+        source:
+          registry:
+            url: docker://quay.io/kubermatic-virt-disks/ubuntu:24.04-amd64
+        storage:
+          storageClassName: kubev-vms
+          resources:
+            requests:
+              storage: 10Gi
+  template:
+    metadata:
+      annotations:
+        # Kube-OVN logical switch of the NIC; KubeV writes it next to the network name
+        ${BAD_NETWORK}.${NAMESPACE}.ovn.kubernetes.io/logical_switch: ${BAD_NETWORK}
+    spec:
+      # what dashboard-created VMs get; left unset it is None and a drain shuts the VM down
+      evictionStrategy: LiveMigrate
+      domain:
+        devices:
+          logSerialConsole: true
+          disks:
+            - name: disk0
+              bootOrder: 1
+              disk: {}
+            - name: cloudinitdisk
+              disk: {}
+          interfaces:
+            - name: net0
+              bridge: {}
+      networks:
+        - name: net0
+          multus:
+            default: true
+            networkName: ${NAMESPACE}/${BAD_NETWORK}
+      volumes:
+        - name: disk0
+          dataVolume:
+            name: lab-broken-net-disk0
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              hostname: lab-broken-net

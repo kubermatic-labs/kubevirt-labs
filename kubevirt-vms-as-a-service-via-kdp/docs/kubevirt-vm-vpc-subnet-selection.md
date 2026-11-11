@@ -41,7 +41,7 @@ VirtualMachine's own metadata.
 
 ## Example: VM on a VPC subnet
 
-Working reference - this is `vm/netgo`, which came up on `10.166.10.7`:
+Working reference - this is `vm/tenant-a-vm`, which came up on `10.166.10.7`:
 
 ```yaml
 spec:

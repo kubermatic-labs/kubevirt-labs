@@ -1,5 +1,9 @@
 # Snapshot & Restore Demo for Windows 10 VM
 
+> [!NOTE]
+> The tested guide is [lab 08, Snapshots and rollback](../../../labs/08-snapshots-and-rollback/README.md).
+> The manifests here are an older, untested sketch: their VM, namespace and snapshot names do not match.
+
 This folder contains example manifests to create and restore KubeVirt VM snapshots for the `vm-win-10-preset` virtual machine.
 
 Reference: https://kubevirt.io/user-guide/storage/snapshot_restore_api/

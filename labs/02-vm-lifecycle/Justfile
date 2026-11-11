@@ -1,0 +1,151 @@
+# VM lifecycle on Kubermatic Virtualization: clone a VM, and show what a VM is made of
+#
+# KubeV 1.3 has no clone action in the dashboard; `just clone` does it with a KubeVirt
+# VirtualMachineClone. Start, stop, restart and pause are dashboard buttons (README.md).
+#
+#   in the lab    just clone lab-ubuntu lab-ubuntu-2 (then Start in the UI), just chain lab-ubuntu
+#   afterwards    just cleanup lab-ubuntu-2
+#   self-test     just e2e   (clones lab-ubuntu, boots the clone, deletes it again)
+
+set shell := ["bash", "-uc"]
+
+kubeconfig := env("KUBEV_KUBECONFIG", env("KUBECONFIG", home_directory() / ".kube/config"))
+namespace  := env("KUBEV_NAMESPACE", "kubermatic-virtualization")
+source_vm  := env("LAB_LINUX_VM", "lab-ubuntu")
+j          := just_executable() + " --justfile " + justfile()
+
+export KUBECONFIG := kubeconfig
+
+[private]
+default:
+    @just --list --unsorted --list-heading $'VM lifecycle: clone and resource chain\n\n'
+
+# ==============================================================================
+# lab
+# ==============================================================================
+
+# Clone a VM (running or stopped) into a new, stopped VM with its own disk, MAC and firmware UUID
+[group('lab')]
+clone source target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ns={{namespace}}
+    src=$(kubectl -n $ns get vm {{source}} -o json)
+    kubectl -n $ns get vm {{target}} >/dev/null 2>&1 && { echo "VM {{target}} exists already"; exit 1; }
+    since=$(date +%s)
+    export NAMESPACE=$ns SOURCE={{source}} TARGET={{target}}
+    perl -pe 's/\$\{(\w+)\}/exists $ENV{$1} ? $ENV{$1} : $&/ge' "{{justfile_directory()}}/vm-clone.yaml" | kubectl apply -f -
+    kubectl -n $ns wait vmclone/{{target}} --for=jsonpath='{.status.phase}'=Succeeded --timeout=300s >/dev/null
+    echo "clone Succeeded after $(( $(date +%s) - since )) s"
+    # The clone copies the source's cloud-init: rename the host. The KubeV dashboard keys its
+    # firewall and domain labels on the VM name: set them to the new name where the source has them.
+    patch=$(kubectl -n $ns get vm {{target}} -o json | jq -c --arg s {{source}} --arg t {{target}} --argjson src "$src" '
+      [ (.spec.template.spec.volumes | to_entries[] | select(.value.cloudInitNoCloud.userData // "" | split("\n") | index("hostname: " + $s)) |
+          {op: "replace", path: "/spec/template/spec/volumes/\(.key)/cloudInitNoCloud/userData",
+           value: (.value.cloudInitNoCloud.userData | split("\n") | map(if . == "hostname: " + $s then "hostname: " + $t else . end) | join("\n"))}),
+        ("fw.kubevirt-manager.io/vm-name", "kubevirt.io/domain" | select($src.metadata.labels[.] != null) | gsub("/"; "~1") as $k |
+          {op: "add", path: "/metadata/labels/\($k)", value: $t},
+          {op: "add", path: "/spec/template/metadata/labels/\($k)", value: $t}) ]')
+    [ "$patch" = "[]" ] || kubectl -n $ns patch vm {{target}} --type json -p "$patch" >/dev/null
+    kubectl -n $ns get vm {{target}} -o json | jq -r '"{{target}}: \(.status.printableStatus), disk \([.spec.template.spec.volumes[] | .persistentVolumeClaim.claimName // .dataVolume.name // empty] | join(", ")), MAC from the cluster at first start"'
+    echo "start it: dashboard > Virtual Machines > {{target}} > Start, or: virtctl start -n $ns {{target}}"
+
+# The chain behind a VM: VM -> VMI -> launcher pod -> DataVolume -> PVC -> PV -> Longhorn volume and replicas
+[group('lab')]
+chain vm=source_vm:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    ns={{namespace}}
+    vm=$(kubectl -n $ns get vm {{vm}} -o json) || exit 1
+    line() { printf '%-15s %-46s %s\n' "$@"; }
+    line VirtualMachine {{vm}} "$(jq -r '"\(.status.printableStatus), runStrategy \(.spec.runStrategy // "-"), instancetype \(.spec.instancetype.name // "custom")"' <<<"$vm")"
+    if vmi=$(kubectl -n $ns get vmi {{vm}} -o json 2>/dev/null); then
+      line "  VMI" {{vm}} "$(jq -r '"\(.status.phase) on \(.status.nodeName // "-"), IP \(.status.interfaces[0].ipAddress // "-"), MAC \(.status.interfaces[0].mac // "-")"' <<<"$vmi")"
+      pod=$(kubectl -n $ns get pod -l kubevirt.io=virt-launcher,vm.kubevirt.io/name={{vm}} --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+      line "  Pod" "${pod:--}" "the QEMU/KVM process of the VM, on $(jq -r '.status.nodeName // "-"' <<<"$vmi")"
+    else
+      line "  VMI" "-" "stopped: no VMI, no pod - the disks stay"
+    fi
+    jq -r '.spec.template.spec.volumes[] | [.name, (.persistentVolumeClaim.claimName // .dataVolume.name // ""), (if .cloudInitNoCloud then "cloud-init (NoCloud), part of the VM spec" elif .containerDisk then "container disk (ephemeral)" else "" end)] | join("|")' <<<"$vm" |
+    while IFS='|' read -r name claim other; do
+      if [ -z "$claim" ]; then line "  Volume" "$name" "$other"; continue; fi
+      dv=$(kubectl -n $ns get dv "$claim" -o jsonpath='{.status.phase}' 2>/dev/null)
+      line "  Volume" "$name" "${dv:+DataVolume $claim ($dv) -> }PVC $claim"
+      pvc=$(kubectl -n $ns get pvc "$claim" -o json 2>/dev/null) || { line "" "" "PVC $claim not found"; continue; }
+      pv=$(jq -r .spec.volumeName <<<"$pvc")
+      line "    PVC" "$claim" "$(jq -r '"\(.status.capacity.storage), \(.status.accessModes | join(",")), \(.spec.volumeMode), class \(.spec.storageClassName)"' <<<"$pvc")"
+      lh=$(kubectl -n longhorn-system get volumes.longhorn.io "$pv" -o json 2>/dev/null) || { line "    PV" "$pv" "(not a Longhorn volume)"; continue; }
+      line "    PV" "$pv" "$(jq -r '"Longhorn volume \(.status.state)/\(.status.robustness), attached to \(.status.currentNodeID // "-")"' <<<"$lh")"
+      line "    replicas" "" "$(kubectl -n longhorn-system get replicas.longhorn.io -l longhornvolume="$pv" -o json | jq -r '[.items[] | "\(.spec.nodeID) \(.status.currentState)"] | join(", ")')"
+    done
+
+# The lab VM and its clones (every VM whose name starts with it): status, node, IP, instance type
+[group('lab')]
+status:
+    kubectl -n {{namespace}} get vm -o json | jq -r '.items[] | select(.metadata.name | startswith("{{source_vm}}")) | "\(.metadata.name): \(.status.printableStatus), instancetype \(.spec.instancetype.name // "custom")"'
+    kubectl -n {{namespace}} get vmi -o wide | awk 'NR == 1 || index($1, "{{source_vm}}") == 1'
+
+# ==============================================================================
+# clean up and self-test
+# ==============================================================================
+
+# Delete a clone made by `just clone` and its disk (the restored PVC has no owner and would stay behind)
+[group('clean up')]
+cleanup target:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    ns={{namespace}}
+    kubectl -n $ns get vmclone {{target}} >/dev/null 2>&1 || { echo "no VirtualMachineClone {{target}} - only clones made by 'just clone' are deleted"; exit 1; }
+    claims=$(kubectl -n $ns get vm {{target}} -o json 2>/dev/null | jq -r '.spec.template.spec.volumes[] | .persistentVolumeClaim.claimName // .dataVolume.name // empty')
+    kubectl -n $ns delete vm {{target}} --ignore-not-found --wait=true
+    deleted=0
+    for c in $claims; do
+      # only disks the clone restored (they carry restore.kubevirt.io/source-vm-name), never a shared one
+      if [ -n "$(kubectl -n $ns get pvc "$c" -o json 2>/dev/null | jq -r '.metadata.labels["restore.kubevirt.io/source-vm-name"] // empty')" ]; then
+        kubectl -n $ns delete pvc "$c" --ignore-not-found && deleted=$((deleted + 1))
+      fi
+    done
+    kubectl -n $ns delete vmclone {{target}} --ignore-not-found
+    if [ $deleted -gt 0 ]; then
+      echo "{{target}}, its restored disk and the VirtualMachineClone are gone"
+    else
+      echo "{{target}} and the VirtualMachineClone are gone; no restored disk found - if the VM was deleted"
+      echo "elsewhere, its disk may be left: kubectl -n $ns get pvc -l restore.kubevirt.io/source-vm-name"
+    fi
+
+# Self-test: clone the Linux lab VM, boot the clone, check its hostname, chain, delete it
+[group('self-test')]
+e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ns={{namespace}} t={{source_vm}}-e2e
+    started=$(date +%s)
+    trap 'echo; echo "== cleanup"; {{j}} cleanup '"$t"' || true' EXIT
+    echo "== 1. clone {{source_vm}} -> $t"; {{j}} clone {{source_vm}} "$t"
+    echo "== 2. start the clone"
+    virtctl start -n $ns "$t" 2> >(grep -vE 'virtctl version|Client Version|Server Version' >&2)
+    # the restored disk can only attach once Longhorn has copied the snapshot into it. Where KubeVirt
+    # logs the serial console (its default; a sidecar container since v1.7), the clone must also log
+    # in under its own hostname.
+    booted=""
+    for i in $(seq 200); do
+      pod=$(kubectl -n $ns get pod -l kubevirt.io=virt-launcher,vm.kubevirt.io/name="$t" --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+      if [ -n "$pod" ]; then
+        if kubectl -n $ns get pod "$pod" -o jsonpath='{.spec.containers[*].name} {.spec.initContainers[*].name}' | grep -qw guest-console-log; then
+          log=$(kubectl -n $ns logs "$pod" -c guest-console-log 2>/dev/null || true)
+          if grep -q "$t login:" <<<"$log"; then booted=hostname; break; fi
+        elif [ "$(kubectl -n $ns get vmi "$t" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; then
+          booted=ready; break
+        fi
+      fi
+      [ $((i % 10)) = 0 ] && echo "  $(( $(date +%s) - started )) s: $(kubectl -n $ns get vm "$t" -o jsonpath='{.status.printableStatus}')"
+      sleep 3
+    done
+    [ -n "$booted" ] || { echo "FAIL: $t not up after 10 min"; exit 1; }
+    if [ "$booted" = hostname ]; then
+      echo "$t boots with its own hostname after $(( $(date +%s) - started )) s"
+    else
+      echo "$t is Ready after $(( $(date +%s) - started )) s (no serial console log, so the hostname is not checked)"
+    fi
+    echo "== 3. chain"; {{j}} chain "$t"
+    echo "== e2e passed in $(( ($(date +%s) - started) / 60 )) min"

@@ -3,7 +3,7 @@
 Notable changes to the KubeVirt-VMs-as-a-Service KDP offering. Dates are the commit dates on
 `main`.
 
-## Unreleased
+## 2026-09-16
 
 ### Changed
 
@@ -22,8 +22,8 @@ Notable changes to the KubeVirt-VMs-as-a-Service KDP offering. Dates are the com
   published. Without it KDP keeps serving the previous API shape with no error anywhere.
 - `just sc-rgds-recreate` rebuilds a CRD stuck on a breaking schema change, and refuses while
   any objects of that kind still exist.
-- `just kdp-ui` / `just kdp-ui-export` apply and re-export the dashboard create forms and
-  list views, now checked in under `kdp/ui-config/`.
+- `just kdp-ui` / `just kdp-ui-export` apply and re-export the dashboard create forms, list
+  views and the Windows VM detail view, now checked in under `kdp/ui-config/`.
 - `sc-rgds` waits on the RGD's `Ready` condition instead of `status.state`, which stays
   `Active` even when kro has refused the CRD update.
 - Status surfaced on the network kinds: `realName`, `vpcRealName`, `phase`, `availableIPs`,

@@ -1,0 +1,27 @@
+# Clone ${SOURCE} into ${TARGET}: KubeVirt snapshots the source (online if it runs), restores
+# the disk into a new PVC and creates a new, stopped VM with a new MAC and firmware UUID.
+# The KubeV-UI labels that carry the VM name are filtered out, so the clone does not claim to
+# be ${SOURCE}; `just clone` sets them, and the cloud-init hostname, to ${TARGET} afterwards.
+apiVersion: clone.kubevirt.io/v1beta1
+kind: VirtualMachineClone
+metadata:
+  name: ${TARGET}
+  namespace: ${NAMESPACE}
+spec:
+  source:
+    apiGroup: kubevirt.io
+    kind: VirtualMachine
+    name: ${SOURCE}
+  target:
+    apiGroup: kubevirt.io
+    kind: VirtualMachine
+    name: ${TARGET}
+  labelFilters:
+    - "*"
+    - "!fw.kubevirt-manager.io/vm-name"
+    - "!kubevirt.io/domain"
+  template:
+    labelFilters:
+      - "*"
+      - "!fw.kubevirt-manager.io/vm-name"
+      - "!kubevirt.io/domain"

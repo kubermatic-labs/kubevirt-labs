@@ -29,7 +29,7 @@ DISK_FILE="${1:-${DISKS_DIR}/win10-golden.img.gz}"
 # later deploys clone it into a Block VM disk, and a Block->Block clone is a raw dd copy.
 # A Filesystem golden instead forces a host-assisted clone whose source pod runs `du` and
 # dies on the root-owned lost+found ("Permission denied"), so the clone never finishes.
-# See ../README.md ("Cluster prerequisites").
+# See ../../README.md ("Cluster prerequisites: Longhorn storage").
 STORAGE_CLASS="${TARGET_STORAGE_CLASS:-kubev-vms}"
 VOLUME_MODE="${VOLUME_MODE:-block}"
 ACCESS_MODE="${ACCESS_MODE:-ReadWriteMany}"

@@ -1,0 +1,32 @@
+# Probe on the VMs' subnet: pings the Linux VM every 0.2 s and opens a TCP connection to the
+# Windows VM's RDP port every 0.5 s, so a live migration or a crash shows up as gaps.
+# `just probe-up` fills in the ${...} values; `just probe` reads it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lab-probe
+  namespace: ${NAMESPACE}
+  annotations:
+    # the same attachment the KubeV dashboard gives a VM NIC on this subnet
+    v1.multus-cni.io/default-network: ${NAMESPACE}/${NETWORK}
+    ${NETWORK}.${NAMESPACE}.ovn.kubernetes.io/logical_switch: ${NETWORK}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: probe
+      image: nicolaka/netshoot:v0.13
+      env:
+        - {name: LINUX_VM, value: "${LINUX_IP}"}
+        - {name: WINDOWS_VM, value: "${WINDOWS_IP}"}
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          ping -D -i 0.2 -W 1 "$LINUX_VM" | while read -r l; do echo "ping $l"; done &
+          while true; do
+            if nc -z -w 1 "$WINDOWS_VM" 3389 2>/dev/null; then r=ok; else r=FAIL; fi
+            echo "rdp $(date +%T) $r"
+            sleep 0.5
+          done
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {memory: 64Mi}

@@ -1,0 +1,47 @@
+# Example KubeVirt CR: the settings the KubeVirt examples in this repo were first written against.
+# Compare your cluster with it: `kubectl -n kubevirt get kubevirt kubevirt -o yaml`. On KubeV, do
+# not apply it over the live CR: KubeV's installer manages that object, and further KubeVirt
+# feature gates go into its config file, under `kubevirt.developerConfiguration.featureGates`.
+#
+# How the Kubermatic demo environment (KubeV v1.3.0, KubeVirt v1.7.4) differs, 2026-10-28:
+#
+# | Setting                           | Here              | Demo environment    | Effect there                                         |
+# |-----------------------------------|-------------------|---------------------|------------------------------------------------------|
+# | parallelMigrationsPerCluster      | 10                | unset: 5            | at most 5 live migrations at a time                  |
+# | parallelOutboundMigrationsPerNode | 5                 | unset: 2            | a drain moves 2 VMs off a node at a time (lab 05)    |
+# | allowAutoConverge                 | unset: false      | true, set by KubeV  | slows a busy VM's vCPUs until its migration finishes |
+# | vmRolloutStrategy                 | unset: LiveUpdate | Stage, set by KubeV | CPU and memory changes wait for a restart (lab 06)   |
+# | gate VMPersistentState            | on                | not listed          | none: GA in KubeVirt v1.7                            |
+# | gate LiveMigration                | commented out     | on                  | none: GA                                             |
+# | gate CPUNodeDiscovery             | commented out     | on                  | none: GA                                             |
+#
+# Same on both: VMExport, HotplugVolumes, BlockVolume, CPUManager, DataVolumes, ExpandDisks (on the
+# demo environment since 2026-10-28: a running guest sees a grown disk, lab 03),
+# ExperimentalIgnitionSupport, Sidecar, Snapshot. KubeVirt v1.7 has no DataVolumes or BlockVolume
+# gate any more: both features are always on. KubeV v1.3's installer turns on VMExport,
+# HotplugVolumes, BlockVolume and Snapshot by itself; the demo environment's other gates were added
+# by hand.
+apiVersion: kubevirt.io/v1
+kind: KubeVirt
+metadata:
+  name: kubevirt
+  namespace: kubevirt
+spec:
+  configuration:
+    developerConfiguration:
+      featureGates:
+      - VMExport
+      - HotplugVolumes
+      - BlockVolume
+      - CPUManager
+        #- CPUNodeDiscovery default feature
+      - DataVolumes
+      - ExpandDisks
+      - ExperimentalIgnitionSupport  # Flatcar Ignition support
+        #- LiveMigration default feature
+      - Sidecar
+      - Snapshot                     # VM Export / Snapshot Support https://kubevirt.io/user-guide/storage/snapshot_restore_api/
+      - VMPersistentState            # Windows VM UEFI state persistence
+    migrations:
+      parallelMigrationsPerCluster: 10
+      parallelOutboundMigrationsPerNode: 5

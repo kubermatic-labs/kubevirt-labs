@@ -1,5 +1,5 @@
 
-upload via kubectl cp to the [registry server](../../hack/vm-image-registry.yaml)
+upload via kubectl cp to the [registry server](../../kubev-setup/vm-image-registry.yaml)
 check images 
 k exec -n kube-system vm-image-registry-79bbbf66c-5zfxk -- ls -lah /usr/share/nginx/html/vms/
 
@@ -20,7 +20,7 @@ storage device setting
 - sata during boot (without virtio guest driver no other works) 
 - scsi works after reboot (and installed driver)
 - virtio didn't worked at all, hanging boot screen [win-error-bootscreen.png](.assets/win-error-bootscreen.png)
-- kubevirt driver image is crucial, need to match to kubevirt verison (at least I asume it from my test)
+- kubevirt driver image is crucial, need to match to kubevirt version (at least I assume it from my test)
   ```yaml
         - containerDisk:
           image: quay.io/kubevirt/virtio-container-disk:v1.5.3

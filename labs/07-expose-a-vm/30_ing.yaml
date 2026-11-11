@@ -1,0 +1,33 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: demo-vm-ingress
+  namespace: kubermatic-virtualization
+  annotations:
+    # 1. Annotation to specify the ClusterIssuer for cert-manager
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  # 2. Specify the IngressClass to be used (nginx)
+  ingressClassName: "nginx"
+  # 3. Define the TLS configuration for the hostname. <host> is a placeholder for a DNS name
+  #    that points at your ingress controller; README.md step 6 fills it in with sed.
+  tls:
+  - hosts:
+    - <host>
+    secretName: demo-vm-tls-secret
+
+  # 4. Define the routing rules
+  rules:
+  - host: <host>
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            # Route traffic to the defined service
+            name: demo-vm
+            port:
+              # Use the service port 80 (defined as 'http' in the Service)
+              number: 80

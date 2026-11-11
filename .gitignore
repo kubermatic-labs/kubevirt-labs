@@ -6,3 +6,4 @@
 *kubeconfig
 *kubeconfig.crypt
 kubev-basic-auth-credentials
+.secret/

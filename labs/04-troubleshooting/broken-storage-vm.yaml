@@ -1,0 +1,63 @@
+# Troubleshooting case "VM does not start - storage": the disk's image tag has a typo
+# (ubuntu:24.4-amd64 instead of 24.04), so the CDI import never finishes and the VM waits
+# for its disk. Fix: recreate the disk from the right image (see the topic README).
+# `just break` fills in the ${...} values.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: lab-broken-disk
+  namespace: ${NAMESPACE}
+spec:
+  runStrategy: Always
+  instancetype:
+    kind: VirtualMachineClusterInstancetype
+    name: u1.small
+  preference:
+    kind: VirtualMachineClusterPreference
+    name: ubuntu
+  dataVolumeTemplates:
+    - metadata:
+        name: lab-broken-disk-disk0
+      spec:
+        source:
+          registry:
+            url: docker://quay.io/kubermatic-virt-disks/ubuntu:24.4-amd64
+        storage:
+          storageClassName: kubev-vms
+          resources:
+            requests:
+              storage: 10Gi
+  template:
+    metadata:
+      annotations:
+        # Kube-OVN logical switch of the NIC; KubeV writes it next to the network name
+        ${NETWORK}.${NAMESPACE}.ovn.kubernetes.io/logical_switch: ${NETWORK}
+    spec:
+      # what dashboard-created VMs get; left unset it is None and a drain shuts the VM down
+      evictionStrategy: LiveMigrate
+      domain:
+        devices:
+          logSerialConsole: true
+          disks:
+            - name: disk0
+              bootOrder: 1
+              disk: {}
+            - name: cloudinitdisk
+              disk: {}
+          interfaces:
+            - name: net0
+              bridge: {}
+      networks:
+        - name: net0
+          multus:
+            default: true
+            networkName: ${NAMESPACE}/${NETWORK}
+      volumes:
+        - name: disk0
+          dataVolume:
+            name: lab-broken-disk-disk0
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              hostname: lab-broken-disk
