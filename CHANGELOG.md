@@ -62,6 +62,7 @@ they are now.
 
 | Date       | Change                                                                                     | Path then                                             |
 |------------|--------------------------------------------------------------------------------------------|-------------------------------------------------------|
+| 2026-11-03 | VMs as a Service via KDP: Linux VMs live-migrate when their node is drained                | `kubevirt-vms-as-a-service-via-kdp/`                  |
 | 2026-10-26 | runbook: add vCPUs and memory to a running VM                                              | `cpu-memory-hotplug/`                                 |
 | 2026-10-03 | edge router config for a 5G uplink                                                         | `kubernetes/kubev-edge-setup/edge-network/`           |
 | 2026-09-17 | KubeOne clusters whose nodes are KubeVirt VMs (kubev-dc, edge); edge node and router setup | `kubernetes/`                                         |
